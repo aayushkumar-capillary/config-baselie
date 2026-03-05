@@ -1,0 +1,39 @@
+# Environment and secrets (never commit credentials)
+.env
+.env.local
+.env.*.local
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+.venv/
+venv/
+env/
+*.egg-info/
+.eggs/
+dist/
+build/
+
+# Export output (generated CSVs)
+output/
+
+# IDE / editor
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Logs and coverage (if tests added later)
+*.log
+.coverage
+htmlcov/
+.pytest_cache/
+.mypy_cache/

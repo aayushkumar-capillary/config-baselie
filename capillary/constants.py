@@ -1,0 +1,17 @@
+SERVICE_PATHS = {
+    "ARYA": "/arya/api/v1",
+    "EMF": "/loyalty/emf/v1",
+    "INTOUCH_API": "/v2",
+    "INTOUCH_V3_API": "/v3",
+    "IRIS": "/iris/v2",
+    "COUPONS_API": "/coupon/api/v1",
+    "LOYALTY": "/loyalty/api/v1",
+    "INCENTIVES": "/incentives/api/v1",
+    "ORG_SETTINGS": "/arya/api/v1/org-settings",
+    "PROMOTION_MANAGEMENT": "/v1/promotion-management",
+    "NSE": "/arya/api/v1/nse",
+    "CREATIVES": "/arya/api/v1/creatives",
+    "REWARD_CORE": "/core/v1",
+    "ADIONA": "/adiona/api/v1",
+    "NSE_API": "/reonexport/v1",
+}
