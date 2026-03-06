@@ -47,7 +47,14 @@ class PromotionAPI:
         unclaimed_only: Optional[bool] = None,
         limit: Optional[int] = None,
         offset: Optional[int] = None,
+        sort_on: Optional[str] = None,
+        order: Optional[str] = None,
     ) -> APIResponse:
+        """List cart promotions / gift vouchers with filters, pagination, and optional sort.
+
+        Pagination: use limit and offset. Sort: pass sort_on (e.g. "LAST_UPDATED_ON", "ID")
+        and order ("ASC" or "DESC"). Response data via response.data.
+        """
         params: Dict[str, Any] = {}
         if name:
             params["name"] = name
@@ -65,6 +72,10 @@ class PromotionAPI:
             params["limit"] = limit
         if offset is not None:
             params["offset"] = offset
+        if sort_on is not None:
+            params["sortOn"] = sort_on
+        if order is not None:
+            params["order"] = order
         return self.client._get(
             f"{self.base_path}/promotions/filters", params=params or None
         )

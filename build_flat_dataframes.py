@@ -1,16 +1,14 @@
 """
-Capillary configuration export: fetch all config entities from the Capillary API
-and write them to CSV files. All list exports are filtered to the last N years (default: 1)
-by last-modified or start date where available.
+Capillary configuration export: fetch config entities from the Capillary API
+and write them to CSV files. Each list export is capped at MAX_EXPORT_ITEMS (500) per entity.
 
 Usage:
-    python build_flat_dataframes.py [--output-dir DIR] [--years N] [--count-only] [--program-id ID]
+    python build_flat_dataframes.py [--output-dir DIR] [--count-only] [--program-id ID]
     python build_flat_dataframes.py --all-programs   # export for every loyalty program
 
 Environment (required unless overridden by CLI):
     CAPILLARY_HOST, CAPILLARY_ORG_ID, CAPILLARY_USERNAME, CAPILLARY_PASSWORD.
     CAPILLARY_PROGRAM_ID or --program-id (required unless --all-programs).
-    CAPILLARY_EXPORT_LAST_YEARS (optional; default 1; overridden by --years).
 """
 
 from __future__ import annotations
@@ -19,7 +17,6 @@ import argparse
 import logging
 import os
 import sys
-from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Optional
 
 import json
@@ -44,9 +41,12 @@ DEFAULT_OUTPUT_DIR = os.path.join(SCRIPT_DIR, "output", "api_data")
 PAGE_SIZE_CAMPAIGNS = 10
 PAGE_SIZE_AUDIENCES = 10  # IRIS API max per request for /audience
 PAGE_SIZE_EMF_PROMOTIONS = 50
-PAGE_SIZE_CART_PROMOTIONS = 100
+PAGE_SIZE_CART_PROMOTIONS = 500
 PAGE_SIZE_COUPON_SERIES = 100
 PAGE_SIZE_TARGET_GROUPS = 1000
+
+# Max items to export per entity (top N)
+MAX_EXPORT_ITEMS = 500
 
 # Total-count keys to look for in API responses
 TOTAL_COUNT_KEYS = (
@@ -58,65 +58,10 @@ TOTAL_COUNT_KEYS = (
     "size",
 )
 
-# Default: only include config items from the last N years (applies to all list exports with dates)
-DEFAULT_EXPORT_LAST_YEARS = 1.0
-
-# Module-level output dir and last-n-years (set in main from CLI/env)
+# Module-level output dir (set in main from CLI/env)
 _output_dir: str = DEFAULT_OUTPUT_DIR
-_export_last_years: float = DEFAULT_EXPORT_LAST_YEARS
 
 logger = logging.getLogger(__name__)
-
-# Date keys tried in order for "reference date" (last modified or start). Nested attribution checked.
-DATE_KEYS_LAST_MODIFIED = (
-    "lastModifiedOn", "lastUpdatedOn", "modifiedOn", "updatedAt", "modificationDate",
-)
-DATE_KEYS_START_OR_CREATED = (
-    "startDate", "startDateISO", "createdOn", "createdDate", "endDate", "validFrom",
-)
-
-
-def _parse_date_from_item(item: Dict[str, Any], keys: tuple) -> Optional[datetime]:
-    """Extract a datetime from item (top-level or attribution). Returns None if not found or invalid."""
-    for key in keys:
-        val = item.get(key)
-        if val is None and isinstance(item.get("attribution"), dict):
-            val = item["attribution"].get(key)
-        if val is None:
-            continue
-        if isinstance(val, (int, float)):
-            try:
-                ts = int(val)
-                sec = ts / 1000.0 if ts > 1e10 else ts
-                return datetime.fromtimestamp(sec, tz=timezone.utc)
-            except (ValueError, OSError):
-                continue
-        if isinstance(val, str):
-            val = val.strip().replace("Z", "+00:00")
-            try:
-                return datetime.fromisoformat(val)
-            except ValueError:
-                pass
-    return None
-
-
-def _get_reference_date(item: Dict[str, Any]) -> Optional[datetime]:
-    """Best-effort reference date: last modified first, then start/created."""
-    d = _parse_date_from_item(item, DATE_KEYS_LAST_MODIFIED)
-    if d is not None:
-        return d
-    return _parse_date_from_item(item, DATE_KEYS_START_OR_CREATED)
-
-
-def _is_within_last_years(item: Dict[str, Any], years: float) -> bool:
-    """True if item's reference date is within the last `years` years; if no date found, include item."""
-    ref = _get_reference_date(item)
-    if ref is None:
-        return True
-    if ref.tzinfo is None:
-        ref = ref.replace(tzinfo=timezone.utc)
-    cutoff = datetime.now(timezone.utc) - timedelta(days=years * 365.25)
-    return ref >= cutoff
 
 
 # -----------------------------------------------------------------------------
@@ -292,6 +237,15 @@ def safe_api_call(label: str, api_function: Callable[[], Any]) -> Any:
         return None
 
 
+def _extract_data_or_result(data: Any) -> List:
+    """Extract list from API response (data or result key, or raw list)."""
+    if isinstance(data, list):
+        return data
+    if isinstance(data, dict):
+        return data.get("data", data.get("result", []))
+    return []
+
+
 def get_total_from_response(resp: Any, keys: Optional[tuple] = None) -> Optional[int]:
     """Extract total count from API response if present (raw or under response/result/data/entity)."""
     keys = keys or TOTAL_COUNT_KEYS
@@ -324,9 +278,11 @@ def paginate_all(
     extract_items: Callable[[Any], List],
     page_size: int = 50,
     count_only: bool = False,
+    max_items: Optional[int] = None,
 ) -> List[Dict]:
     """
     Paginate through an endpoint: optionally show total from first response, then collect all items.
+    If max_items is set, stop after collecting that many items (e.g. top 500).
     """
     try:
         resp = fetch_page(0, page_size)
@@ -346,6 +302,11 @@ def paginate_all(
         return []
 
     all_items: List[Dict] = list(items)
+    if max_items is not None and len(all_items) >= max_items:
+        all_items = all_items[:max_items]
+        logger.info("%s: fetched %d items (capped at %d)", label, len(all_items), max_items)
+        return all_items
+
     page = 1
     logger.info("%s: page %d (+%d items, total so far: %d)", label, page, len(items), len(all_items))
 
@@ -355,6 +316,8 @@ def paginate_all(
 
     offset = page_size
     while True:
+        if max_items is not None and len(all_items) >= max_items:
+            break
         page += 1
         try:
             resp = fetch_page(offset, page_size)
@@ -366,6 +329,10 @@ def paginate_all(
         if not items:
             break
         all_items.extend(items)
+        if max_items is not None and len(all_items) >= max_items:
+            all_items = all_items[:max_items]
+            logger.info("%s: page %d (+%d items, total so far: %d, capped at %d)", label, page, len(items), len(all_items), max_items)
+            break
         logger.info("%s: page %d (+%d items, total so far: %d)", label, page, len(items), len(all_items))
         if len(items) < page_size:
             break
@@ -383,11 +350,9 @@ def paginate_all(
 def export_campaigns(
     client: CapillaryAPIClient,
     count_only: bool = False,
-    last_years: Optional[float] = None,
 ) -> None:
-    """Export campaigns to CSV (API max 10 per page). Filtered to last N years when last_years set."""
-    years = last_years if last_years is not None else _export_last_years
-    logger.info("Exporting campaigns (last %.1f years)...", years)
+    """Export top N campaigns to CSV (API max 10 per page)."""
+    logger.info("Exporting campaigns (top %d)...", MAX_EXPORT_ITEMS)
     campaigns = paginate_all(
         label="campaigns",
         fetch_page=lambda off, lim: client.campaigns.list_campaigns(
@@ -396,24 +361,18 @@ def export_campaigns(
         extract_items=lambda d: d.get("campaignsResponses", []) if isinstance(d, dict) else [],
         page_size=PAGE_SIZE_CAMPAIGNS,
         count_only=count_only,
+        max_items=MAX_EXPORT_ITEMS,
     )
-    if not campaigns:
-        return
-    filtered = [c for c in campaigns if _is_within_last_years(c, years)]
-    if len(filtered) < len(campaigns):
-        logger.info("Campaigns: filtered to last %.1f years: %d kept, %d excluded", years, len(filtered), len(campaigns) - len(filtered))
-    if filtered:
-        save_dataframe(items_to_dataframe(filtered, "campaigns"), "campaigns")
+    if campaigns:
+        save_dataframe(items_to_dataframe(campaigns, "campaigns"), "campaigns")
 
 
 def export_audiences(
     client: CapillaryAPIClient,
     count_only: bool = False,
-    last_years: Optional[float] = None,
 ) -> None:
-    """Export audiences to CSV (IRIS API max 10 per page). Filtered to last N years when last_years set."""
-    years = last_years if last_years is not None else _export_last_years
-    logger.info("Exporting audiences (last %.1f years)...", years)
+    """Export top N audiences to CSV (IRIS API max 10 per page)."""
+    logger.info("Exporting audiences (top %d)...", MAX_EXPORT_ITEMS)
     audiences = paginate_all(
         label="audiences",
         fetch_page=lambda off, lim: client.campaigns.get_audiences(
@@ -422,114 +381,77 @@ def export_audiences(
         extract_items=lambda d: d if isinstance(d, list) else [],
         page_size=PAGE_SIZE_AUDIENCES,
         count_only=count_only,
+        max_items=MAX_EXPORT_ITEMS,
     )
-    if not audiences:
-        return
-    filtered = [a for a in audiences if _is_within_last_years(a, years)]
-    if len(filtered) < len(audiences):
-        logger.info("Audiences: filtered to last %.1f years: %d kept, %d excluded", years, len(filtered), len(audiences) - len(filtered))
-    if filtered:
-        save_dataframe(items_to_dataframe(filtered, "audiences"), "audiences")
+    if audiences:
+        save_dataframe(items_to_dataframe(audiences, "audiences"), "audiences")
 
 
 def export_emf_promotions(
     client: CapillaryAPIClient,
     count_only: bool = False,
-    last_years: Optional[float] = None,
 ) -> None:
-    """Export EMF (loyalty) promotions to CSV. Filtered to last N years when last_years set."""
-    years = last_years if last_years is not None else _export_last_years
-    logger.info("Exporting EMF promotions (last %.1f years)...", years)
+    """Export top N EMF (loyalty) promotions to CSV."""
+    logger.info("Exporting EMF promotions (top %d)...", MAX_EXPORT_ITEMS)
     items = paginate_all(
         label="emf_promotions",
         fetch_page=lambda off, lim: client.loyalty.list_promotions(limit=lim, offset=off),
         extract_items=lambda d: d if isinstance(d, list) else [],
         page_size=PAGE_SIZE_EMF_PROMOTIONS,
         count_only=count_only,
+        max_items=MAX_EXPORT_ITEMS,
     )
-    if not items:
-        return
-    filtered = [i for i in items if _is_within_last_years(i, years)]
-    if len(filtered) < len(items):
-        logger.info("EMF promotions: filtered to last %.1f years: %d kept, %d excluded", years, len(filtered), len(items) - len(filtered))
-    if filtered:
-        save_dataframe(items_to_dataframe(filtered, "emf_promotions"), "emf_promotions")
+    if items:
+        save_dataframe(items_to_dataframe(items, "emf_promotions"), "emf_promotions")
 
 
 def export_cart_promotions(
     client: CapillaryAPIClient,
     count_only: bool = False,
-    last_years: Optional[float] = None,
 ) -> None:
-    """Export cart promotions / gift vouchers to CSV. Filtered to last N years when last_years set."""
-    years = last_years if last_years is not None else _export_last_years
-    logger.info("Exporting cart promotions (last %.1f years)...", years)
-
-    def extract(d: Any) -> List:
-        if isinstance(d, list):
-            return d
-        if isinstance(d, dict):
-            return d.get("data", d.get("result", []))
-        return []
-
+    """Export top N cart promotions / gift vouchers to CSV (sorted by last updated DESC)."""
+    logger.info("Exporting cart promotions (top %d)...", MAX_EXPORT_ITEMS)
     items = paginate_all(
         label="cart_promotions",
         fetch_page=lambda off, lim: client.promotion.get_cart_promo_or_gift_voucher_by_name(
-            limit=lim, offset=off
+            limit=lim,
+            offset=off,
+            sort_on="LAST_UPDATED_ON",
+            order="DESC",
         ),
-        extract_items=extract,
+        extract_items=_extract_data_or_result,
         page_size=PAGE_SIZE_CART_PROMOTIONS,
         count_only=count_only,
+        max_items=MAX_EXPORT_ITEMS,
     )
-    if not items:
-        return
-    filtered = [i for i in items if _is_within_last_years(i, years)]
-    if len(filtered) < len(items):
-        logger.info("Cart promotions: filtered to last %.1f years: %d kept, %d excluded", years, len(filtered), len(items) - len(filtered))
-    if filtered:
-        save_dataframe(items_to_dataframe(filtered, "cart_promotions"), "cart_promotions")
+    if items:
+        save_dataframe(items_to_dataframe(items, "cart_promotions"), "cart_promotions")
 
 
 def export_coupon_series(
     client: CapillaryAPIClient,
     count_only: bool = False,
-    last_years: Optional[float] = None,
 ) -> None:
-    """Export coupon series to CSV. Filtered to last N years when last_years set."""
-    years = last_years if last_years is not None else _export_last_years
-    logger.info("Exporting coupon series (last %.1f years)...", years)
-
-    def extract(d: Any) -> List:
-        if isinstance(d, list):
-            return d
-        if isinstance(d, dict):
-            return d.get("data", d.get("result", []))
-        return []
-
+    """Export top N coupon series to CSV."""
+    logger.info("Exporting coupon series (top %d)...", MAX_EXPORT_ITEMS)
     items = paginate_all(
         label="coupon_series",
         fetch_page=lambda off, lim: client.coupon.list_coupon_series(limit=lim, offset=off),
-        extract_items=extract,
+        extract_items=_extract_data_or_result,
         page_size=PAGE_SIZE_COUPON_SERIES,
         count_only=count_only,
+        max_items=MAX_EXPORT_ITEMS,
     )
-    if not items:
-        return
-    filtered = [i for i in items if _is_within_last_years(i, years)]
-    if len(filtered) < len(items):
-        logger.info("Coupon series: filtered to last %.1f years: %d kept, %d excluded", years, len(filtered), len(items) - len(filtered))
-    if filtered:
-        save_dataframe(items_to_dataframe(filtered, "coupon_series"), "coupon_series")
+    if items:
+        save_dataframe(items_to_dataframe(items, "coupon_series"), "coupon_series")
 
 
 def export_target_groups(
     client: CapillaryAPIClient,
     count_only: bool = False,
-    last_years: Optional[float] = None,
 ) -> None:
-    """Export target groups to CSV (deduplicated by targetGroupId). Filtered to last N years when last_years set."""
-    years = last_years if last_years is not None else _export_last_years
-    logger.info("Exporting target groups (last %.1f years)...", years)
+    """Export top N target groups to CSV (deduplicated by targetGroupId)."""
+    logger.info("Exporting target groups (top %d)...", MAX_EXPORT_ITEMS)
     raw_list = paginate_all(
         label="target_groups",
         fetch_page=lambda off, lim: client.org_settings.get_all_target_groups(
@@ -538,22 +460,20 @@ def export_target_groups(
         extract_items=lambda d: d.get("targets", []) if isinstance(d, dict) else [],
         page_size=PAGE_SIZE_TARGET_GROUPS,
         count_only=count_only,
+        max_items=MAX_EXPORT_ITEMS,
     )
     if not raw_list:
         return
     seen: set = set()
-    items: List[Dict] = []
+    items: List[Dict[str, Any]] = []
     for tg in raw_list:
         gid = tg.get("targetGroupId")
         if gid and gid not in seen:
             seen.add(gid)
             items.append(tg)
     logger.info("Target groups: %d raw → %d unique", len(raw_list), len(items))
-    filtered = [tg for tg in items if _is_within_last_years(tg, years)]
-    if len(filtered) < len(items):
-        logger.info("Target groups: filtered to last %.1f years: %d kept, %d excluded", years, len(filtered), len(items) - len(filtered))
-    if filtered:
-        save_dataframe(items_to_dataframe(filtered, "target_groups"), "target_groups")
+    if items:
+        save_dataframe(items_to_dataframe(items, "target_groups"), "target_groups")
 
 
 def _to_list(x: Any) -> List:
@@ -626,10 +546,10 @@ def export_static_configs(
 
 def main() -> None:
     """Run the full export or count-only mode."""
-    global _output_dir, _export_last_years
+    global _output_dir
 
     parser = argparse.ArgumentParser(
-        description="Export Capillary configuration data to CSV (last N years).",
+        description="Export Capillary configuration data to CSV (top 500 per entity).",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=__doc__,
     )
@@ -638,13 +558,6 @@ def main() -> None:
         default=os.getenv("CAPILLARY_EXPORT_OUTPUT_DIR", ""),
         metavar="DIR",
         help="Output directory for CSV files (default: ./output/api_data)",
-    )
-    parser.add_argument(
-        "--years",
-        type=float,
-        default=None,
-        metavar="N",
-        help="Only include config items from the last N years (default: 1 or CAPILLARY_EXPORT_LAST_YEARS)",
     )
     parser.add_argument(
         "--count-only",
@@ -679,15 +592,6 @@ def main() -> None:
 
     base_output_dir = args.output_dir.strip() or DEFAULT_OUTPUT_DIR
     _output_dir = base_output_dir
-    if args.years is not None:
-        _export_last_years = args.years
-    else:
-        try:
-            env_years = os.getenv("CAPILLARY_EXPORT_LAST_YEARS", "").strip()
-            _export_last_years = float(env_years) if env_years else DEFAULT_EXPORT_LAST_YEARS
-        except ValueError:
-            _export_last_years = DEFAULT_EXPORT_LAST_YEARS
-    logger.info("Export window: last %.1f years (config items with dates outside this are excluded)", _export_last_years)
 
     config = load_config(
         program_id_override=args.program_id,
